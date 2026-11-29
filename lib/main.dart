@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 
 import 'core.dart';
 
@@ -49,13 +51,19 @@ class Home extends StatelessWidget {
         return Scaffold(
           appBar: AppBar(
             title: const Text('LanTalk'),
-            actions: [IconButton(icon: const Icon(Icons.settings), onPressed: () => _settings(context))],
+            actions: [
+              if (Platform.isAndroid)
+                IconButton(tooltip: 'Scan QR', icon: const Icon(Icons.qr_code_scanner), onPressed: () => _scan(context)),
+              IconButton(tooltip: 'Show my QR', icon: const Icon(Icons.qr_code), onPressed: () => _showQr(context)),
+              IconButton(tooltip: 'Connect by IP', icon: const Icon(Icons.lan), onPressed: () => _connectIp(context)),
+              IconButton(icon: const Icon(Icons.settings), onPressed: () => _settings(context)),
+            ],
           ),
           body: Column(children: [
             ListTile(
               leading: Icon(platformIcon(svc.platform)),
               title: Text('This device: ${svc.myName}'),
-              subtitle: Text('${platformLabel(svc.platform)} • ${svc.myIp.isEmpty ? "no network" : svc.myIp}'),
+              subtitle: Text('${platformLabel(svc.platform)} • ${svc.localIps.isEmpty ? "no network" : svc.localIps.join(", ")}'),
             ),
             if (svc.error != null) Padding(padding: const EdgeInsets.all(8), child: Text(svc.error!, style: const TextStyle(color: Colors.red))),
             const Divider(height: 1),
@@ -64,7 +72,7 @@ class Home extends StatelessWidget {
                   ? const Center(
                       child: Padding(
                       padding: EdgeInsets.all(24),
-                      child: Text('Looking for devices…\nOpen LanTalk on your other device and connect to the same WiFi.', textAlign: TextAlign.center),
+                      child: Text('Looking for devices…\nOpen LanTalk on your other device and connect to the same WiFi/hotspot.\n\nNot showing up? Tap the QR icon on one device and scan it from the other, or use "Connect by IP".', textAlign: TextAlign.center),
                     ))
                   : ListView(
                       children: [
@@ -87,6 +95,71 @@ class Home extends StatelessWidget {
           ]),
         );
       },
+    );
+  }
+
+  void _showQr(BuildContext context) {
+    showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Scan to connect'),
+        content: SizedBox(
+          width: 260,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Container(
+              color: Colors.white,
+              padding: const EdgeInsets.all(8),
+              child: QrImageView(data: svc.pairPayload, size: 240),
+            ),
+            const SizedBox(height: 8),
+            Text('Or type this IP on the other device:\n${svc.localIps.isEmpty ? "no network" : svc.localIps.join("\n")}  (port ${svc.port})',
+                textAlign: TextAlign.center),
+          ]),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close'))],
+      ),
+    );
+  }
+
+  Future<void> _scan(BuildContext context) async {
+    final code = await Navigator.push<String>(context, MaterialPageRoute(builder: (_) => const ScanPage()));
+    if (code == null || !context.mounted) return;
+    final msg = ScaffoldMessenger.of(context);
+    msg.showSnackBar(const SnackBar(content: Text('Connecting…')));
+    final err = await svc.connectFromQr(code);
+    msg.hideCurrentSnackBar();
+    msg.showSnackBar(SnackBar(content: Text(err ?? 'Connected!')));
+  }
+
+  void _connectIp(BuildContext context) {
+    final ip = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (dctx) => AlertDialog(
+        title: const Text('Connect by IP'),
+        content: TextField(
+          controller: ip,
+          autofocus: true,
+          keyboardType: TextInputType.url,
+          decoration: const InputDecoration(labelText: 'Other device IP (e.g. 192.168.43.1)', hintText: 'optional :port'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dctx), child: const Text('Cancel')),
+          TextButton(
+            onPressed: () async {
+              final parts = ip.text.trim().split(':');
+              final port = parts.length > 1 ? int.tryParse(parts[1]) ?? httpPort : httpPort;
+              final msg = ScaffoldMessenger.of(context);
+              Navigator.pop(dctx);
+              msg.showSnackBar(const SnackBar(content: Text('Connecting…')));
+              final err = await svc.connectTo([parts[0]], port);
+              msg.hideCurrentSnackBar();
+              msg.showSnackBar(SnackBar(content: Text(err ?? 'Connected!')));
+            },
+            child: const Text('Connect'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -239,6 +312,31 @@ class _ChatPageState extends State<ChatPage> {
           Align(alignment: Alignment.centerLeft, child: content),
           Text(time, style: const TextStyle(fontSize: 10, color: Colors.black54)),
         ]),
+      ),
+    );
+  }
+}
+
+class ScanPage extends StatefulWidget {
+  const ScanPage({super.key});
+  @override
+  State<ScanPage> createState() => _ScanPageState();
+}
+
+class _ScanPageState extends State<ScanPage> {
+  bool _done = false;
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Scan LanTalk QR')),
+      body: MobileScanner(
+        onDetect: (cap) {
+          if (_done) return;
+          final v = cap.barcodes.map((b) => b.rawValue).whereType<String>().firstOrNull;
+          if (v == null) return;
+          _done = true;
+          Navigator.pop(context, v);
+        },
       ),
     );
   }

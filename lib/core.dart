@@ -45,6 +45,7 @@ class Peer {
   DateTime lastSeen = DateTime.fromMillisecondsSinceEpoch(0);
   Peer(this.id, this.name, this.platform);
   bool get online => DateTime.now().difference(lastSeen).inSeconds < 7;
+  bool get recentlySeen => DateTime.now().difference(lastSeen).inSeconds < 4;
 }
 
 /// Everything: discovery (UDP broadcast), server (HTTP), local storage, sync.
@@ -66,6 +67,7 @@ class LanService extends ChangeNotifier {
   final _ids = <String, Set<String>>{};
   final _syncing = <String>{};
   final _downloading = <String>{};
+  final _pinging = <String>{};
   HttpServer? _http;
   RawDatagramSocket? _udp;
   Timer? _ticker;
@@ -92,7 +94,10 @@ class LanService extends ChangeNotifier {
     final pf = File('${_root.path}${_sep}peers.json');
     if (pf.existsSync()) {
       (jsonDecode(pf.readAsStringSync()) as Map).forEach((id, v) {
-        peers[id] = Peer(id, v['name'], v['platform']);
+        final p = Peer(id, v['name'], v['platform']);
+        p.ip = v['ip'] ?? '';
+        p.port = v['port'] ?? httpPort;
+        peers[id] = p;
       });
     }
     for (final f in _chatDir.listSync().whereType<File>()) {
@@ -132,8 +137,13 @@ class LanService extends ChangeNotifier {
     } catch (e) {
       error = 'Network start failed: $e';
     }
+    _refreshIps();
     _ticker = Timer.periodic(const Duration(seconds: 2), (_) {
       _announce();
+      // UDP broadcast is unreliable on hotspots/firewalls: also check known peers directly over HTTP.
+      for (final p in peers.values) {
+        if (p.ip.isNotEmpty && !p.recentlySeen) _ping(p);
+      }
       notifyListeners();
     });
   }
@@ -142,7 +152,7 @@ class LanService extends ChangeNotifier {
       .writeAsStringSync(jsonEncode({'id': myId, 'name': myName, 'pin': pin}));
 
   void _savePeers() => File('${_root.path}${_sep}peers.json').writeAsStringSync(
-      jsonEncode({for (final p in peers.values) p.id: {'name': p.name, 'platform': p.platform}}));
+      jsonEncode({for (final p in peers.values) p.id: {'name': p.name, 'platform': p.platform, 'ip': p.ip, 'port': p.port}}));
 
   void setName(String n) {
     if (n.trim().isEmpty) return;
@@ -158,21 +168,33 @@ class LanService extends ChangeNotifier {
   }
 
   // ---------------- discovery ----------------
-  Future<void> _announce() async {
-    final s = _udp;
-    if (s == null) return;
-    final data = utf8.encode(jsonEncode({'app': 'lantalk', 'id': myId, 'name': myName, 'platform': platform, 'port': port}));
-    final targets = <String>{'255.255.255.255'};
+  /// All usable private IPv4 addresses of this device (hotspot / WiFi / ethernet).
+  List<String> localIps = [];
+
+  Future<void> _refreshIps() async {
+    final ips = <String>[];
     try {
       for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
         for (final a in i.addresses) {
-          if (a.isLoopback) continue;
-          final o = a.address.split('.');
-          targets.add('${o[0]}.${o[1]}.${o[2]}.255');
-          if (myIp.isEmpty || !a.address.startsWith('169.254')) myIp = myIp.isEmpty ? a.address : myIp;
+          if (a.isLoopback || a.address.startsWith('169.254')) continue;
+          ips.add(a.address);
         }
       }
     } catch (_) {}
+    localIps = ips;
+    myIp = ips.isEmpty ? '' : ips.first;
+  }
+
+  Future<void> _announce() async {
+    final s = _udp;
+    if (s == null) return;
+    await _refreshIps();
+    final data = utf8.encode(jsonEncode({'app': 'lantalk', 'id': myId, 'name': myName, 'platform': platform, 'port': port}));
+    final targets = <String>{'255.255.255.255'};
+    for (final ip in localIps) {
+      final o = ip.split('.');
+      targets.add('${o[0]}.${o[1]}.${o[2]}.255');
+    }
     for (final t in targets) {
       try {
         s.send(data, InternetAddress(t), discoveryPort);
@@ -180,24 +202,89 @@ class LanService extends ChangeNotifier {
     }
   }
 
+  /// Register/refresh a peer that we just heard from (UDP beacon, HTTP hello or ping reply).
+  Peer _touch(String id, String name, String platform, String ip, int port) {
+    final p = peers.putIfAbsent(id, () => Peer(id, name, platform));
+    final wasOnline = p.online;
+    final changed = p.name != name || p.platform != platform || p.ip != ip || p.port != port;
+    p.name = name;
+    p.platform = platform;
+    p.ip = ip;
+    p.port = port;
+    p.lastSeen = DateTime.now();
+    if (changed || !_ids.containsKey(id)) _savePeers();
+    if (!wasOnline || changed) {
+      notifyListeners();
+      if (!wasOnline) Future.delayed(const Duration(milliseconds: 400), () => sync(p));
+    }
+    return p;
+  }
+
+  Map<String, dynamic> get _hello => {'id': myId, 'name': myName, 'platform': platform, 'port': port};
+
+  Future<Map?> _helloTo(String ip, int port) async {
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+    try {
+      final r = await c.postUrl(Uri.parse('http://$ip:$port/hello'));
+      r.headers.contentType = ContentType.json;
+      r.add(utf8.encode(jsonEncode(_hello)));
+      final resp = await r.close().timeout(const Duration(seconds: 4));
+      final s = await utf8.decoder.bind(resp).join();
+      if (resp.statusCode != 200) return null;
+      final j = jsonDecode(s);
+      return (j is Map && j['app'] == 'lantalk') ? j : null;
+    } catch (_) {
+      return null;
+    } finally {
+      c.close(force: true);
+    }
+  }
+
+  Future<void> _ping(Peer p) async {
+    if (!_pinging.add(p.id)) return;
+    try {
+      final j = await _helloTo(p.ip, p.port);
+      if (j != null && j['id'] == p.id) _touch(p.id, j['name'], j['platform'], p.ip, j['port']);
+    } finally {
+      _pinging.remove(p.id);
+    }
+  }
+
+  /// QR payload other devices scan to connect to this one.
+  String get pairPayload => jsonEncode({'app': 'lantalk', 'ips': localIps, 'port': port, 'pin': pin, 'id': myId, 'name': myName});
+
+  /// Connect directly by IP (typed or scanned). Returns null on success, else an error message.
+  Future<String?> connectTo(List<String> ips, int port, {String? pinFromPair}) async {
+    for (final ip in ips) {
+      final j = await _helloTo(ip.trim(), port);
+      if (j == null) continue;
+      if (j['id'] == myId) return 'That is this device.';
+      if (pinFromPair != null && pinFromPair != pin) {
+        pin = pinFromPair;
+        _saveIdentity();
+      }
+      _touch(j['id'], j['name'], j['platform'], ip.trim(), j['port']);
+      return null;
+    }
+    return 'Could not reach the device. Make sure both are on the same WiFi/hotspot and LanTalk is open.';
+  }
+
+  /// Handles scanned QR text. Returns null on success, else an error message.
+  Future<String?> connectFromQr(String text) async {
+    try {
+      final j = jsonDecode(text);
+      if (j is! Map || j['app'] != 'lantalk') return 'Not a LanTalk QR code.';
+      return connectTo(List<String>.from(j['ips'] ?? []), j['port'] ?? httpPort, pinFromPair: (j['pin'] ?? '') as String);
+    } catch (_) {
+      return 'Not a LanTalk QR code.';
+    }
+  }
+
   void _onBeacon(Datagram d) {
     try {
       final j = jsonDecode(utf8.decode(d.data));
       if (j['app'] != 'lantalk' || j['id'] == myId) return;
-      final id = j['id'] as String;
-      final p = peers.putIfAbsent(id, () => Peer(id, j['name'], j['platform']));
-      final wasOnline = p.online;
-      final changed = p.name != j['name'] || p.platform != j['platform'];
-      p.name = j['name'];
-      p.platform = j['platform'];
-      p.ip = d.address.address;
-      p.port = j['port'];
-      p.lastSeen = DateTime.now();
-      if (changed || !_ids.containsKey(id)) _savePeers();
-      if (!wasOnline || changed) {
-        notifyListeners();
-        if (!wasOnline) Future.delayed(const Duration(milliseconds: 400), () => sync(p));
-      }
+      _touch(j['id'], j['name'], j['platform'], d.address.address, j['port']);
     } catch (_) {}
   }
 
@@ -226,6 +313,17 @@ class LanService extends ChangeNotifier {
   void _serve() {
     _http!.listen((req) async {
       try {
+        if (req.method == 'POST' && req.uri.path == '/hello') {
+          final j = jsonDecode(await utf8.decoder.bind(req).join());
+          final ip = req.connectionInfo?.remoteAddress.address;
+          if (j is Map && j['id'] != null && ip != null && j['id'] != myId) {
+            _touch(j['id'], j['name'], j['platform'], ip, j['port']);
+          }
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({'app': 'lantalk', ..._hello}));
+          await req.response.close();
+          return;
+        }
         if (pin.isNotEmpty && req.headers.value('x-pin') != pin) {
           req.response.statusCode = 403;
           await req.response.close();
